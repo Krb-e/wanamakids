@@ -345,6 +345,8 @@ const M=v=>moneyC(v), K=v=>moneyC(v);
 const pc=(n,d=1)=>nf(n,d)+'%';
 const dlt=(v,inv=false)=>{if(v==null||!isFinite(v))return '<span class="delta">—</span>';const ar=v>0?'▲':'▼';return `<span class="delta ${(inv?v<0:v>0)?'up':'dn'}">${ar} ${nf(Math.abs(v),1)}%</span>`;};
 function dpct(cur,prev,inv){if(prev==null||prev===0||!isFinite(prev))return '<span class="delta">—</span> vs período ant.';return dlt((cur-prev)/prev*100,inv)+' vs período ant.';}
+function dproy(cur,p){if(!p)return '<span class="delta">—</span> vs proyección';return dlt((cur-p)/p*100)+' vs proy. '+M(p);}
+const hhmm=d=>String(d.getHours()).padStart(2,'0')+':'+String(d.getMinutes()).padStart(2,'0');
 
 /* ============ FECHAS ============ */
 function iso(d){return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');}
@@ -378,7 +380,7 @@ let CFG=null;                 // fila de eventos
 let DATA={};                  // crudo por tabla
 let DAYS=[];                  // [{k:'YYYY-MM-DD', dow, dm, avail}]
 let CTX={};                   // {all:{head,deltas}, 'YYYY-MM-DD':{...}}
-let OBJ={}, RITMO=0, LASTTS='';
+let OBJ={}, RITMO=0, LASTTS='', PROY=null;   // PROY: proyección del cliente por corte (null si el seller no la tiene)
 const state={tab:'overview',day:'all',postsN:5,postsFilter:'all',itemsSort:'v'};
 const HAS={tienda:true,paid:true,google:true,meli:false,social:false,sprint:false,email:false};
 
@@ -415,7 +417,7 @@ async function loadData(){
   const tTo=E_cur+'T23:59:59';
   try{
     const mlP=meliLoad(pFrom,E_cur);
-    const [rev,ga4,tn,meta,google,ma,mlo,igPosts,igacc,ins,igSt,gev,gitems,em,fc,emLast]=await Promise.all([
+    const [rev,ga4,tn,meta,google,ma,mlo,igPosts,igacc,ins,igSt,gev,gitems,em,fc,emLast,pr,tnLd,mlLd]=await Promise.all([
       sb(T('revenue'),'date,source_medium,purchase_revenue,transactions,sessions,total_users,add_to_carts','date',pFrom,E_cur),
       sb(T('ga4_sessions'),'date,source_medium,total_users,sessions,transactions,total_revenue','date',pFrom,E_cur),
       sb(T('tiendanube_orders'),'date,order_payment_status,order_total_paid,order_total_products','date',pFrom,E_cur),
@@ -437,7 +439,11 @@ async function loadData(){
       // facturación diaria propia (sellers sin Tiendanube con planilla de ventas): si la tabla falta da 404 y se ignora
       sb(T('facturacion'),'date,venta_real,pedidos','date',pFrom,E_cur),
       // último envío de email (cualquier fecha): la pestaña Email se muestra si el seller tiene email, aunque no haya envíos en el evento
-      fetch(SUPABASE_URL+'/rest/v1/'+T('email_marketing')+'?select=date,campaign_name&order=date.desc&limit=1',{headers:HDR}).then(r=>r.ok?r.json():[]).catch(()=>[])
+      fetch(SUPABASE_URL+'/rest/v1/'+T('email_marketing')+'?select=date,campaign_name&order=date.desc&limit=1',{headers:HDR}).then(r=>r.ok?r.json():[]).catch(()=>[]),
+      // proyección del cliente por corte (si la tabla falta da 404 y se compara contra el período anterior)
+      sb(T('proyeccion_evento'),'*',null),
+      sbQ(T('tiendanube_orders'),'select=loaded_at&order=loaded_at.desc&limit=1'),
+      sbQ(T('ml_orders'),'select=loaded_at&order=loaded_at.desc&limit=1')
     ]);
     // historias (tabla aparte) como posteos tipo STORY: entran al filtro "Historias" de Social
     const ig=igPosts.concat(igSt.map(s=>({...s,media_product_type:'STORY',saved:0,likes:0,comments:0,follows_from_post:s.follows})));
@@ -467,6 +473,7 @@ async function loadData(){
     HAS.social = ig.length>0 || igacc.length>0;
     HAS.sprint = DATA.ins.length>0;
     DATA.emLast = emLast[0]||null;
+    PROY = pr.length?buildProy(pr,tnLd,mlLd):null;
     HAS.email = em.length>0 || !!DATA.emLast;   // si el seller tiene email; sin envíos en el evento la pestaña muestra un aviso
     HAS.emailInsights = DATA.ins.some(i=>/mail/i.test(i.area||''));
     HAS.paidInsights = DATA.ins.some(i=>/paid/i.test(i.area||''));
@@ -566,6 +573,23 @@ function buildRitmo(){
   const todayFrac=(today>=fi&&today<=ff)?(today.getHours()+today.getMinutes()/60)/24:0;
   RITMO=Math.min((fullDone+todayFrac)/total,1);
 }
+/* ===== proyección del cliente: acumulado del día por corte (8, 10 … 24 h). El warehouse no tiene hora de la orden,
+   así que el real se compara contra la proyección a la hora de la última carga de cada fuente ===== */
+function buildProy(rows,tnLd,mlLd){
+  const by={}; rows.forEach(r=>{(by[r.fecha]||(by[r.fecha]=[])).push({h:+r.corte,tienda:+r.tienda,meli:+r.meli});});
+  Object.values(by).forEach(a=>a.sort((x,y)=>x.h-y.h));
+  const now=new Date(), cut=x=>{const d=x&&x[0]&&x[0].loaded_at?new Date(x[0].loaded_at):now;return d>now?now:d;};
+  return {by,cutTienda:cut(tnLd),cutMeli:cut(mlLd)};
+}
+// proyección acumulada de un día a una hora: interpolación lineal entre cortes (00:00 = 0)
+function proyDia(dk,f,h){const a=PROY&&PROY.by[dk];if(!a)return null;let ph=0,pv=0;
+  for(const p of a){if(h<=p.h)return pv+(p[f]-pv)*(p.h>ph?(h-ph)/(p.h-ph):1);ph=p.h;pv=p[f];}
+  return pv;}
+// proyección de [a,b] al corte de la última carga: días anteriores al cierre (24 h), el día de la carga hasta esa hora, los siguientes en 0
+function proyHasta(a,b,f){if(!PROY)return null;const c=f==='meli'?PROY.cutMeli:PROY.cutTienda,ck=iso(c),ch=c.getHours()+c.getMinutes()/60;
+  let s=0,any=false;Object.keys(PROY.by).forEach(dk=>{if(dk<a||dk>b)return;any=true;s+=dk<ck?proyDia(dk,f,24):dk===ck?proyDia(dk,f,ch):0;});
+  return any?s:null;}
+const proyDe=(D,f)=>proyHasta(...meliRange(D),f);
 function maxDataTs(){
   const ds=DATA.store.map(x=>x.date).filter(Boolean);
   const mx=ds.sort().slice(-1)[0]||'';
@@ -612,7 +636,7 @@ function head(){
   document.getElementById('ptitle').innerHTML=TITLES[state.tab][1];
   const nombreCliente=titleCase(CLIENTE_KEY);
   const periodo=state.day==='all'?`${fmtD(DATA._win.S_cur)} – ${fmtD(DATA._win.E_cur)}`:D.dayLabel;
-  document.getElementById('pctx').innerHTML=`<b>${nombreCliente}</b> · ${CFG.nombre} · ${D.future?('día aún no transcurrido · comienza el '+D.dm):periodo} · vs. período anterior equivalente`;
+  document.getElementById('pctx').innerHTML=`<b>${nombreCliente}</b> · ${CFG.nombre} · ${D.future?('día aún no transcurrido · comienza el '+D.dm):periodo} · ${PROY?`facturación vs. proyección del cliente al corte de las ${hhmm(PROY.cutTienda)}`:'vs. período anterior equivalente'}`;
   document.getElementById('upd').innerHTML=`<i></i>Último dato cargado: <b>${fmtD(LASTTS)}</b>${DATA._hasFact?` · ventas hasta <b>${fmtD(DATA._lastFact)}</b>`:''} &nbsp;·&nbsp; datos reales desde Supabase`;
 }
 function fmtD(s){if(!s)return '—';const d=parseISO(s.slice(0,10));return d.getDate()+'/'+(d.getMonth()+1);}
@@ -636,12 +660,12 @@ function kc(l,v,s,or){return `<div class="kc"><div class="kl">${l}</div><div cla
 function secH(t,pill,logo){return `<div class="sec"><div class="l"></div><span class="t">${t}</span>${pill?`<span class="pill">${pill}</span>`:''}${logo?`<img class="srclogo${logo.cls||''}" src="${logo.src}" alt="${logo.alt}"${logo.st?` style="${logo.st}"`:''}>`:''}</div>`;}
 
 /* ---- objetivo row ---- */
-function objRow(n,cur,obj,fmt,budget,col){
+function objRow(n,cur,obj,fmt,budget,col,idealP){
   if(!obj)return '';
-  const av=cur/obj*100, ideal=RITMO*100, ok=!budget&&av>=ideal;
+  const av=cur/obj*100, ideal=idealP!=null?idealP:RITMO*100, ok=!budget&&av>=ideal;
   return `<div class="objc"><div class="oh"><span class="on">${n}</span><span class="op ${ok?'ok':''}"${col?` style="color:${col}"`:''}>${nf(av,0)}%</span></div>
   <div class="track"><div class="fill" style="width:${Math.min(100,av)}%${col?`;background:${col}`:''}"></div><div class="ideal" style="left:${Math.min(100,ideal)}%"></div></div>
-  <div class="od"><span><b>${fmt(cur)}</b> de ${fmt(obj)}</span><span>ritmo ideal ${nf(ideal,0)}%</span></div></div>`;
+  <div class="od"><span><b>${fmt(cur)}</b> de ${fmt(obj)}</span><span>${idealP!=null?'según proyección':'ritmo ideal'} ${nf(ideal,0)}%</span></div></div>`;
 }
 
 /* ---- OVERVIEW ---- */
@@ -656,14 +680,14 @@ function ovTab(D){
   ${h.factSrc==='Ventas'?`<div class="note"><div class="ni">i</div><p>La <strong>facturación</strong> y las <strong>órdenes</strong> salen de la <strong>planilla de ventas diaria</strong> de ${titleCase(CLIENTE_KEY)}, la misma que usa el dashboard común. Es un dato por día: no hay desglose por hora y se carga con uno o dos días de demora. Los días todavía sin cargar se muestran en “—”.</p></div>`:''}
   ${objAll?`${secH('Objetivos del evento · avance','Ritmo ideal '+nf(RITMO*100,0)+'%')}
   <div class="obj">
-    ${objRow(factLbl(h),h.fact,OBJ.fact,M)}
+    ${objRow(factLbl(h),h.fact,OBJ.fact,M,false,null,PROY&&OBJ.fact?(proyDe(D,'tienda')||0)/OBJ.fact*100:null)}
     ${objRow(ordLbl(h),h.ord,OBJ.ord,v=>nf(v))}
     ${objRow('Inversión Meta',h.invMeta,OBJ.invMeta,M,true,'var(--ke-blue)')}
     ${HAS.google?objRow('Inversión Google',h.invGoogle,OBJ.invGoogle,M,true,'var(--ke-green)'):''}
   </div>`:''}
   ${secH('Tienda · resumen',(h.factSrc==='Tiendanube'||h.factSrc==='Ventas')?'Facturación real':factPill(h,'Facturación GA4'),h.factSrc==='Tiendanube'?{src:L.tiendanube,alt:'Tiendanube'}:null)}
   <div class="kgrid kg4">
-    ${kc(factLbl(h),FX(h,M(h.fact)),objAll?dpct(h.fact,CTX.all.prev.fact):(h.factSrc==='Ventas'?'planilla de ventas':h.factSrc),1)}
+    ${kc(factLbl(h),FX(h,M(h.fact)),PROY?dproy(h.fact,proyDe(D,'tienda')):objAll?dpct(h.fact,CTX.all.prev.fact):(h.factSrc==='Ventas'?'planilla de ventas':h.factSrc),1)}
     ${kc('Ticket promedio',FX(h,M(h.ticket)),objAll?dpct(h.ticket,CTX.all.prev.ticket):'nominal')}
     ${kc(isPaidSrc(h)?'Tasa de conversión (paid)':'Tasa de conversión',FX(h,pc(h.cvr,2)),objAll?dpct(h.cvr,CTX.all.prev.cvr):(isPaidSrc(h)?'órdenes / sesiones paid':'órdenes / sesiones'))}
     ${kc(ordLbl(h),FX(h,nf(h.ord)),objAll?dpct(h.ord,CTX.all.prev.ord):'transacciones')}
@@ -671,7 +695,7 @@ function ovTab(D){
   ${meliOverview(D)}
   ${secH('Tendencia del evento · facturación por día',isPaidSrc(h)?'Por día · atribuida a pauta (GA4)':'Por día')}
   <div class="chart"><div class="ch"><span class="ct">${isPaidSrc(h)?'Facturación atribuida a pauta (GA4) por día':'Facturación por día'}</span>
-    <div class="legend"><span><i style="background:#ff700a"></i>Facturación</span><span><i style="background:rgba(230,230,230,.14);border:1px solid rgba(230,230,230,.3)"></i>Objetivo diario</span></div></div>
+    <div class="legend"><span><i style="background:#ff700a"></i>Facturación</span><span><i style="background:rgba(230,230,230,.14);border:1px solid rgba(230,230,230,.3)"></i>${PROY?'Proyección del día':'Objetivo diario'}</span>${PROY?'<span><i style="background:none;border-top:2px dashed #fff;height:0;margin-top:4px"></i>Proyección al corte</span>':''}</div></div>
     <div id="daily"></div></div>
   ${secH('Distribución de sesiones por fuente',nf(h.ses)+' sesiones · GA4')}
   ${srcBars(h)}`;
@@ -698,7 +722,7 @@ function tiTab(D){
     <div class="bd">Inversión total <b style="color:var(--ke-text)">${M(h.inv)}</b> · ${isPaidSrc(h)?'facturación atribuida a pauta (GA4)':'facturación'} <b style="color:var(--ke-text)">${FX(h,M(h.fact))}</b> · ROAS ${FX(h,nf(h.inv?h.fact/h.inv:0,1)+'x')}.</div></div>
   ${secH('Comportamiento de la tienda · KPIs',(h.factSrc==='Tiendanube'||h.factSrc==='Ventas')?'Facturación real':factPill(h,'Facturación GA4 / revenue'),h.factSrc==='Tiendanube'?{src:L.tiendanube,alt:'Tiendanube'}:null)}
   <div class="kgrid kg4">
-    ${kc(factLbl(h),FX(h,M(h.fact)),objAll?dpct(h.fact,CTX.all.prev.fact):'',1)}
+    ${kc(factLbl(h),FX(h,M(h.fact)),PROY?dproy(h.fact,proyDe(D,'tienda')):objAll?dpct(h.fact,CTX.all.prev.fact):'',1)}
     ${kc(ordLbl(h),FX(h,nf(h.ord)),objAll?dpct(h.ord,CTX.all.prev.ord):'')}
     ${kc('Sesiones',nf(h.ses),'Usuarios '+nf(h.usr))}
     ${kc(isPaidSrc(h)?'Conversión (paid)':'Conversión',FX(h,pc(h.cvr,2)),objAll?dpct(h.cvr,CTX.all.prev.cvr):'')}
@@ -881,18 +905,21 @@ function drawDaily(box){
   const days=DAYS.map(d=>d.k);
   const total=days.length||1;
   const objDay=OBJ.fact?OBJ.fact/total:0;
+  const objD=days.map(dk=>PROY?(proyDia(dk,'tienda',24)||0):objDay);
+  const cutK=PROY?iso(PROY.cutTienda):'', cutV=PROY&&days.includes(cutK)?proyHasta(cutK,cutK,'tienda'):0;
   const real=days.map(dk=>{const c=CTX[dk];return c?c.head.fact:0;});
   const today=iso(DATA._win.today);
   const sel=state.day==='all'?-1:days.indexOf(state.day);
   const W=980,H=250,pad={l:52,r:12,t:14,b:40},iw=W-pad.l-pad.r,ih=H-pad.t-pad.b;
-  const max=Math.max(objDay,...real)*1.15||1,bw=iw/total,bar=bw*0.4,y=v=>pad.t+ih-(v/max)*ih;
+  const max=Math.max(...objD,...real)*1.15||1,bw=iw/total,bar=bw*0.4,y=v=>pad.t+ih-(v/max)*ih;
   let g='';
   for(let i=0;i<=3;i++){const gy=pad.t+ih-(i/3)*ih,val=max*i/3;
     g+=`<line x1="${pad.l}" y1="${gy}" x2="${W-pad.r}" y2="${gy}" stroke="rgba(230,230,230,.07)"/>`;
     g+=`<text x="${pad.l-8}" y="${gy+3}" text-anchor="end" font-size="9" fill="rgba(230,230,230,.38)" font-family="General Sans">${val>=1e6?('$'+(val/1e6).toFixed(1)+'M'):(val>=1e3?('$'+Math.round(val/1e3)+'k'):0)}</text>`;}
   DAYS.forEach((dd,i)=>{const cx=pad.l+bw*i+bw/2;const fut=dd.avail==='future';
     if(sel===i)g+=`<rect x="${cx-bw/2+3}" y="${pad.t}" width="${bw-6}" height="${ih}" rx="4" fill="rgba(255,112,10,.06)"/>`;
-    if(objDay)g+=`<rect x="${cx-bar-3}" y="${y(objDay)}" width="${bar}" height="${pad.t+ih-y(objDay)}" rx="2" fill="rgba(230,230,230,.05)" stroke="rgba(230,230,230,.22)" stroke-width="1"/>`;
+    const ob=objD[i]; if(ob)g+=`<rect x="${cx-bar-3}" y="${y(ob)}" width="${bar}" height="${pad.t+ih-y(ob)}" rx="2" fill="rgba(230,230,230,.05)" stroke="rgba(230,230,230,.22)" stroke-width="1"><title>${PROY?'Proyección del día':'Objetivo diario'} ${M(ob)}</title></rect>`;
+    if(cutV&&dd.k===cutK)g+=`<line x1="${cx+1}" x2="${cx+bar+5}" y1="${y(cutV)}" y2="${y(cutV)}" stroke="#fff" stroke-width="1.5" stroke-dasharray="3 2"><title>Proyección a las ${hhmm(PROY.cutTienda)}: ${M(cutV)}</title></line>`;
     const rv=real[i]||0;
     if(rv>0){const partial=dd.k===today;g+=`<rect x="${cx+3}" y="${y(rv)}" width="${bar}" height="${pad.t+ih-y(rv)}" rx="2" fill="#ff700a" opacity="${partial?.78:1}"/>`;
       if(partial)g+=`<rect x="${cx+3}" y="${y(rv)}" width="${bar}" height="3" fill="rgba(255,255,255,.4)"/>`;}
@@ -980,12 +1007,12 @@ function meliOverview(D){
   const h=meliHead(...meliRange(D)), p=meliPrev();
   return `${secH('Mercado Libre · canal aparte','No suma a la facturación de la tienda',{cls:' ml',src:L.mercadoLibre,alt:'Mercado Libre'})}
   <div class="kgrid kg4">
-    ${kc('Facturación MeLi',M(h.gross),p?dpct(h.gross,p.gross):nf(h.n)+' órdenes',1)}
+    ${kc('Facturación MeLi',M(h.gross),PROY?dproy(h.gross,proyDe(D,'meli')):p?dpct(h.gross,p.gross):nf(h.n)+' órdenes',1)}
     ${kc('Órdenes MeLi',nf(h.n),p?dpct(h.n,p.n):'pago aprobado')}
     ${kc('Inversión Mercado Ads',M(h.inv),'Product Ads + Display')}
     ${kc('ACOS Mercado Ads',h.fact?pc(h.acos):'—',h.inv?'ROAS '+nf(h.roas,1)+'x':'sin pauta')}
   </div>
-  <div class="mlsum">Tienda <b>${M(D.fact)}</b> + Mercado Libre <b>${M(h.gross)}</b> = <b class="or">${M(D.fact+h.gross)}</b> · cada canal se mide por separado; los objetivos y el ACOS general de arriba son sólo de la tienda.</div>`;
+  <div class="mlsum">Tienda <b>${M(D.fact)}</b> + Mercado Libre <b>${M(h.gross)}</b> = <b class="or">${M(D.fact+h.gross)}</b>${PROY?` (proyección ${M((proyDe(D,'tienda')||0)+(proyDe(D,'meli')||0))})`:''} · cada canal se mide por separado; los objetivos y el ACOS general de arriba son sólo de la tienda.</div>`;
 }
 
 /* ---- PESTAÑA MERCADO LIBRE ---- */
@@ -1017,7 +1044,7 @@ function coTab(D){
   <div class="obj">${objRow('Facturación MeLi',h.gross,X.obj.fact,M)}${objRow('Unidades MeLi',h.units,X.obj.uni,v=>nf(v))}</div>`:''}
   ${secH('Ventas · Mercado Libre','Pago aprobado',{cls:' ml',src:L.mercadoLibre,alt:'Mercado Libre'})}
   <div class="kgrid kg4">
-    ${kc('Facturación bruta',M(h.gross),dl(h.gross,p&&p.gross),1)}
+    ${kc('Facturación bruta',M(h.gross),PROY?dproy(h.gross,proyDe(D,'meli')):dl(h.gross,p&&p.gross),1)}
     ${kc('Órdenes',nf(h.n),dl(h.n,p&&p.n))}
     ${kc('Ticket promedio',M(h.ticket),dl(h.ticket,p&&p.ticket))}
     ${kc('Unidades',nf(h.units),dl(h.units,p&&p.units))}
